@@ -20,7 +20,7 @@ class Node {
  remove(){this.parent?.children.splice(this.parent.children.indexOf(this),1);this.isConnected=false;}
  addEventListener(k,fn){if(!this.events.has(k))this.events.set(k,new Set());this.events.get(k).add(fn);}
  removeEventListener(k,fn){this.events.get(k)?.delete(fn);}
- emit(k){for(const fn of this.events.get(k)||[])fn({stopPropagation(){}});}
+ emit(k,extra={}){for(const fn of this.events.get(k)||[])fn({stopPropagation(){},preventDefault(){},...extra});}
 }
 function fixture(){
  const win=new Node('window'),timers=new Map();let next=0;
@@ -473,4 +473,103 @@ test('an unlabelled annotation colour is named: Zotero\'s own name, else the nea
   assert.deepEqual(colorName('#999999'), {name: '회색', near: true});
   assert.equal(colorName(''), null);
   assert.equal(colorName('red'), null);
+});
+
+test('reader toolbar quick file-switcher sits next to Show File, filters to PDF/EPUB/HTML snapshots, replaces current tab in-place, and supports Ctrl/middle-click new tab', async () => {
+  const f = fixture();
+  f.runtime.isSupplementary = item => item.id === 12;
+  // Add an unrelated trailing tab so we verify in-place slot preservation!
+  f.win.Zotero_Tabs._tabs.push({id: 'readerOther', type: 'reader', title: 'Other Paper', data: {itemID: 99}});
+  const parent = {id: 1, key: 'PAPER', libraryID: 1, getAttachments: () => [11, 12, 13, 14, 15, 16]};
+  f.items.set(1, parent);
+  f.items.set(11, {id: 11, key: 'MAIN', parentID: 1, libraryID: 1, isAttachment: () => true, isPDFAttachment: () => true, attachmentFilename: 'main.pdf', fileExists: async () => true, getDisplayTitle: () => 'Main Paper'});
+  f.items.set(12, {id: 12, key: 'SI', parentID: 1, libraryID: 1, isAttachment: () => true, isPDFAttachment: () => true, attachmentFilename: 'si.pdf', fileExists: async () => true, getDisplayTitle: () => 'Supplementary Info'});
+  f.items.set(13, {id: 13, key: 'BOOK', parentID: 1, libraryID: 1, isAttachment: () => true, isEPUBAttachment: () => true, attachmentFilename: 'book.epub', fileExists: async () => true, getDisplayTitle: () => 'EPUB Edition'});
+  f.items.set(14, {id: 14, key: 'SNAP', parentID: 1, libraryID: 1, isAttachment: () => true, isSnapshotAttachment: () => true, attachmentFilename: 'page.html', fileExists: async () => true, getDisplayTitle: () => 'Web Snapshot'});
+  f.items.set(15, {id: 15, key: 'XLSX', parentID: 1, libraryID: 1, isAttachment: () => true, attachmentContentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', attachmentFilename: 'data.xlsx', fileExists: async () => true, getDisplayTitle: () => 'Data Table'});
+  f.items.set(16, {id: 16, key: 'MISS', parentID: 1, libraryID: 1, isAttachment: () => true, isPDFAttachment: () => true, attachmentFilename: 'missing.pdf', fileExists: async () => false, getDisplayTitle: () => 'Missing PDF'});
+
+  let container = null;
+  f.Z.Reader._registeredListeners.find(l => l.type === 'renderToolbar').handler({reader: f.reader, doc: f.doc, append: n => { container = n; }});
+  assert.ok(container.children[0].className.includes('sc-show-file-btn'));
+  const filesBtn = container.children[1];
+  assert.ok(filesBtn && filesBtn.className.includes('sc-files-btn'), 'quick file-switcher sits immediately right of Show File');
+  assert.equal(filesBtn.children[0].tagName, 'svg');
+  assert.equal(filesBtn.attrs['aria-haspopup'], 'menu');
+  assert.equal(filesBtn.attrs['data-opens'], 'menu');
+
+  const filesMenu = f.doc.documentElement.children.find(n => n.className === 'sc-files-menu');
+  assert.ok(filesMenu && filesMenu.hidden === true);
+
+  // Click button -> expands dropdown with exactly the 4 locally available reader-openable files (PDF, SI PDF, EPUB, HTML)
+  filesBtn.emit('click');
+  assert.equal(filesMenu.hidden, false);
+  await new Promise(r => setImmediate(r));
+  const rows = filesMenu.children.filter(n => n.className === 'sc-files-item');
+  assert.equal(rows.length, 4, 'only PDF, EPUB and HTML snapshot locally available files are shown (xlsx and missing PDF excluded)');
+  assert.equal(rows[0].attrs['aria-checked'], 'true');
+  assert.equal(rows[0].children[1].textContent, 'Main Paper');
+  assert.equal(rows[0].children[2].textContent, 'PDF');
+  assert.equal(rows[1].children[1].textContent, 'Supplementary Info');
+  assert.equal(rows[1].children[2].textContent, 'SI');
+  assert.equal(rows[1].children[3].textContent, 'PDF');
+  assert.equal(rows[2].children[2].textContent, 'EPUB');
+  assert.equal(rows[3].children[2].textContent, 'HTML');
+
+  // Ctrl+click on EPUB (13) opens a NEW tab while keeping original reader1 tab intact
+  rows[2].emit('click', {ctrlKey: true});
+  assert.equal(filesMenu.hidden, true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(f.opened.at(-1).id, 13);
+  assert.deepEqual(f.win.Zotero_Tabs._tabs.map(t => t.id), ['library', 'reader1', 'readerOther', 'new13']);
+
+  // Middle-click on Snapshot (14) also opens a NEW tab while keeping reader1 open
+  filesBtn.emit('click');
+  await new Promise(r => setImmediate(r));
+  const rows2 = filesMenu.children.filter(n => n.className === 'sc-files-item');
+  rows2[3].emit('auxclick', {button: 1});
+  await new Promise(r => setImmediate(r));
+  assert.equal(f.opened.at(-1).id, 14);
+  assert.deepEqual(f.win.Zotero_Tabs._tabs.map(t => t.id), ['library', 'reader1', 'readerOther', 'new13', 'new14']);
+
+  // Normal left-click on SI PDF (12) replaces reader1 IN-PLACE at index 1 and closes reader1!
+  filesBtn.emit('click');
+  await new Promise(r => setImmediate(r));
+  const rows3 = filesMenu.children.filter(n => n.className === 'sc-files-item');
+  rows3[1].emit('click');
+  await new Promise(r => setImmediate(r));
+  assert.equal(f.opened.at(-1).id, 12);
+  assert.deepEqual(f.win.Zotero_Tabs._tabs.map(t => t.id), ['library', 'new12', 'readerOther', 'new13', 'new14'], 'new tab takes the exact slot of the closed tab');
+  assert.equal(f.win.Zotero_Tabs.selectedID, 'new12');
+
+  // Escape & cleanup tear down cleanly
+  filesBtn.emit('click');
+  assert.equal(filesMenu.hidden, false);
+  f.doc.emit('keydown', {key: 'Escape'});
+  assert.equal(filesMenu.hidden, true);
+  f.service.stop();
+  assert.equal(filesMenu.isConnected, false);
+});
+
+test('in-place switch selects already-open sibling tab without duplicating and retains current tab on open error', async () => {
+  const f = fixture();
+  const parent = {id: 1, key: 'PAPER', libraryID: 1, getAttachments: () => [11, 12]};
+  f.items.set(1, parent);
+  f.items.set(11, {id: 11, key: 'MAIN', parentID: 1, libraryID: 1, isAttachment: () => true, isPDFAttachment: () => true, fileExists: async () => true, getDisplayTitle: () => 'Main'});
+  f.items.set(12, {id: 12, key: 'SI', parentID: 1, libraryID: 1, isAttachment: () => true, isPDFAttachment: () => true, fileExists: async () => true, getDisplayTitle: () => 'SI'});
+
+  // Failure safety: if Z.Reader.open throws during replace:true, reader1 MUST remain open!
+  const origOpen = f.Z.Reader.open;
+  f.Z.Reader.open = async () => { throw new Error('open failed'); };
+  await assert.rejects(f.service.switchAttachmentVersion(f.win, 12, {replace: true}), /open failed/);
+  assert.deepEqual(f.win.Zotero_Tabs._tabs.map(t => t.id), ['library', 'reader1']);
+  f.Z.Reader.open = origOpen;
+
+  // Already-open target tab: selects existing target tab and closes old tab without calling Reader.open
+  f.win.Zotero_Tabs._tabs.push({id: 'existing12', type: 'reader', title: 'SI', data: {itemID: 12}});
+  await f.service.switchAttachmentVersion(f.win, 12, {replace: true});
+  assert.equal(f.opened.length, 0, 'already-open sibling tab is selected directly');
+  assert.equal(f.win.Zotero_Tabs.selectedID, 'existing12');
+  assert.deepEqual(f.win.Zotero_Tabs._tabs.map(t => t.id), ['library', 'existing12']);
+  f.service.stop();
 });
